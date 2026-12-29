@@ -109,6 +109,13 @@ public static class M3Dialog
 		_ = M3.SwapWindowOpacity(previousOpacity);
 	}
 
+	private static unsafe void KeepDimBehind()
+	{
+		ImGui.PushFont(default);
+		ImGui.GetWindowDrawList().PushTextureID(ImGui.GetDrawListSharedData().TexIdCommon);
+		ImGui.PopFont();
+	}
+
 	private static unsafe void KeepOnTop()
 	{
 		var host = ImGui.GetWindowViewport();
@@ -250,6 +257,7 @@ public static class M3Dialog
 			}
 
 			_disposed = true;
+			KeepDimBehind();
 			ImGui.EndPopup();
 			PopOpaque(previousOpacity);
 		}

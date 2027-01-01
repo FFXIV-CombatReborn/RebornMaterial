@@ -22,9 +22,13 @@ public static class M3Fonts
 
 	internal static bool HasExtraGlyphs => _extraGlyphs != null;
 	private const char BlankGlyph = '\u3000';
-	private const int GameFontCapacity = 12;
-	private const int DefaultFontCapacity = 4;
-	private const int MonoFontCapacity = 4;
+	private const int FullLanguageGlyphThreshold = 256;
+	private const int GameFontCapacity = 6;
+	private const int DefaultFontCapacity = 3;
+	private const int MonoFontCapacity = 2;
+	private const int IdleEvictionFrames = 60;
+
+	private static readonly ushort[] DefaultFontGlyphRanges = [0x20, 0x7E, 0xA0, 0xFF, 0x2000, 0x206F, 0x20A0, 0x20CF, 0];
 
 	private sealed class CachedFont(IFontHandle handle)
 	{
@@ -38,12 +42,12 @@ public static class M3Fonts
 	private static readonly Dictionary<int, CachedFont> _defaultHandles = [];
 	private static readonly Dictionary<int, CachedFont> _monoHandles = [];
 
-	private const int MinFontPx = 1;
+	private const int MinFontPx = 2;
 	private const int MaxFontPx = 256;
 
 	private static int FontKey(float size)
 	{
-		return float.IsFinite(size) ? Math.Clamp((int)MathF.Round(size), MinFontPx, MaxFontPx) : MinFontPx;
+		return float.IsFinite(size) ? Math.Clamp((int)MathF.Round(size / 2f) * 2, MinFontPx, MaxFontPx) : MinFontPx;
 	}
 
 	public static ImFontPtr GetFont(float size)
@@ -64,8 +68,20 @@ public static class M3Fonts
 	{
 		var key = FontKey(M3.PluginInterface.UiBuilder.FontDefaultSizePx * scale);
 
+		// AddDalamudDefaultFont also unconditionally attaches Dalamud's full language glyph range,
+		// duplicating the CJK merge from AttachExtraGlyphs in every default font handle.
 		return Resolve(_defaultHandles, DefaultFontCapacity, key, static px => M3.PluginInterface.UiBuilder.FontAtlas.NewDelegateFontHandle(
-			e => e.OnPreBuild(tk => AttachExtraGlyphs(tk, tk.AddDalamudDefaultFont(px), px))));
+			e => e.OnPreBuild(tk =>
+			{
+				var font = tk.AddDalamudAssetFont(Dalamud.DalamudAsset.NotoSansScMedium, new SafeFontConfig
+				{
+					SizePx = px,
+					GlyphRanges = DefaultFontGlyphRanges,
+				});
+				tk.AddGameSymbol(new SafeFontConfig { SizePx = px, MergeFont = font });
+				AttachExtraGlyphs(tk, font, px);
+				tk.Font = font;
+			})));
 	}
 
 	public static void SetExtraGlyphs(IEnumerable<M3ExtraGlyphs> sets)
@@ -108,11 +124,14 @@ public static class M3Fonts
 			merged.UnionWith(chars);
 		}
 
+		// Only expand the full script language range when a full translation table is present (not just display names),
+		// so dynamically loaded strings such as duty or expansion names from game data are covered too.
+		var includeFullLanguage = mainCount >= FullLanguageGlyphThreshold;
 		var key = string.Empty;
 		if (merged.Count > 0)
 		{
 			_ = merged.Add(BlankGlyph);
-			key = $"{mainFontNo}:{string.Concat(merged)}";
+			key = $"{mainFontNo}:{(includeFullLanguage ? 1 : 0)}:{string.Concat(merged)}";
 		}
 
 		if (key == _extraGlyphsKey)
@@ -121,7 +140,7 @@ public static class M3Fonts
 		}
 
 		_extraGlyphsKey = key;
-		_extraGlyphs = merged.Count > 0 ? new ExtraGlyphSource(mainFontNo, ToRanges(merged)) : null;
+		_extraGlyphs = merged.Count > 0 ? new ExtraGlyphSource(mainFontNo, BuildMergedRanges(mainFontNo, merged, includeFullLanguage)) : null;
 
 		if (M3.IsInitialized)
 		{
@@ -136,6 +155,24 @@ public static class M3Fonts
 		M3Script.ChineseTraditional => 3,
 		_ => 0,
 	};
+
+	private static ushort[] BuildMergedRanges(int fontNo, SortedSet<char> chars, bool includeFullLanguage)
+	{
+		if (!includeFullLanguage)
+		{
+			return ToRanges(chars);
+		}
+
+		var languageTag = fontNo switch
+		{
+			0 => "ja",
+			1 => "ko",
+			2 => "zh-hans",
+			3 => "zh-hant",
+			_ => "zh-hans",
+		};
+		return new FluentGlyphRangeBuilder().WithLanguage(languageTag).With(string.Concat(chars)).BuildExact();
+	}
 
 	private static ushort[] ToRanges(SortedSet<char> chars)
 	{
@@ -171,7 +208,7 @@ public static class M3Fonts
 
 	private static void AttachExtraGlyphs(IFontAtlasBuildToolkitPreBuild tk, ImFontPtr font, float px)
 	{
-		if (_extraGlyphs is not { } extra)
+		if (_extraGlyphs is not { } extra || font.IsNull)
 		{
 			return;
 		}
@@ -207,7 +244,12 @@ public static class M3Fonts
 		var frame = ImGui.GetFrameCount();
 		if (!cache.TryGetValue(key, out var cached))
 		{
-			Evict(cache, capacity - 1, frame);
+			EvictIdle(cache, capacity - 1, frame);
+			if (cache.Count >= capacity)
+			{
+				return Nearest(cache, key, frame) ?? ImGui.GetFont();
+			}
+
 			cached = new CachedFont(create(key));
 			cache[key] = cached;
 		}
@@ -273,12 +315,12 @@ public static class M3Fonts
 		}
 	}
 
-	private static void Evict(Dictionary<int, CachedFont> cache, int keep, int frame)
+	private static void EvictIdle(Dictionary<int, CachedFont> cache, int keep, int frame)
 	{
 		while (cache.Count > keep)
 		{
 			var oldestKey = -1;
-			var oldestFrame = frame;
+			var oldestFrame = frame - IdleEvictionFrames;
 			foreach (var (key, cached) in cache)
 			{
 				if (cached.LastUsedFrame < oldestFrame)
